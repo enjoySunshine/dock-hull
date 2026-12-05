@@ -753,15 +753,13 @@ function pointInPolygon(verts, normal, p){
     return true;
 }
 
-var box_to_sphere = new Vec3();
-var sphereBox_ns = new Vec3();
-var sphereBox_ns1 = new Vec3();
-var sphereBox_ns2 = new Vec3();
-var sphereBox_sides = [new Vec3(),new Vec3(),new Vec3(),new Vec3(),new Vec3(),new Vec3()];
-var sphereBox_sphere_to_corner = new Vec3();
-var sphereBox_side_ns = new Vec3();
-var sphereBox_side_ns1 = new Vec3();
-var sphereBox_side_ns2 = new Vec3();
+var sphereBox_rel = new Vec3();
+var sphereBox_local = new Vec3();
+var sphereBox_closest = new Vec3();
+var sphereBox_corner = new Vec3();
+var sphereBox_normal = new Vec3();
+var sphereBox_worldNormal = new Vec3();
+var sphereBox_worldClosest = new Vec3();
 
 /**
  * @method sphereBox
@@ -776,211 +774,84 @@ var sphereBox_side_ns2 = new Vec3();
  */
 Narrowphase.prototype[Shape.types.SPHERE | Shape.types.BOX] =
 Narrowphase.prototype.sphereBox = function(si,sj,xi,xj,qi,qj,bi,bj,rsi,rsj,justTest){
-    var v3pool = this.v3pool;
+    var R = si.radius;
+    var half = sj.halfExtents;
 
-    // we refer to the box as body j
-    var sides = sphereBox_sides;
-    xi.vsub(xj,box_to_sphere);
-    sj.getSideNormals(sides,qj);
-    var R =     si.radius;
-    var penetrating_sides = [];
+    // Sphere center relative to the box center, expressed in the box local frame.
+    var rel = sphereBox_rel;
+    xi.vsub(xj, rel);
+    var local = sphereBox_local;
+    qj.conjugate(tmpQuat1);
+    tmpQuat1.vmult(rel, local);
 
-    // Check side (plane) intersections
-    var found = false;
+    // Closest point on/in the box to the sphere center. Clamping each local
+    // coordinate to its half extent selects the nearest feature automatically:
+    // a face when one coordinate dominates, an edge or a corner otherwise.
+    var closest = sphereBox_closest;
+    closest.set(
+        Math.max(-half.x, Math.min(half.x, local.x)),
+        Math.max(-half.y, Math.min(half.y, local.y)),
+        Math.max(-half.z, Math.min(half.z, local.z))
+    );
 
-    // Store the resulting side penetration info
-    var side_ns = sphereBox_side_ns;
-    var side_ns1 = sphereBox_side_ns1;
-    var side_ns2 = sphereBox_side_ns2;
-    var side_h = null;
-    var side_penetrations = 0;
-    var side_dot1 = 0;
-    var side_dot2 = 0;
-    var side_distance = null;
-    for(var idx=0,nsides=sides.length; idx!==nsides && found===false; idx++){
-        // Get the plane side normal (ns)
-        var ns = sphereBox_ns;
-        ns.copy(sides[idx]);
+    var normal = sphereBox_normal;
+    var inside =
+        local.x > -half.x && local.x < half.x &&
+        local.y > -half.y && local.y < half.y &&
+        local.z > -half.z && local.z < half.z;
 
-        var h = ns.norm();
-        ns.normalize();
-
-        // The normal/distance dot product tells which side of the plane we are
-        var dot = box_to_sphere.dot(ns);
-
-        if(dot<h+R && dot>0){
-            // Intersects plane. Now check the other two dimensions
-            var ns1 = sphereBox_ns1;
-            var ns2 = sphereBox_ns2;
-            ns1.copy(sides[(idx+1)%3]);
-            ns2.copy(sides[(idx+2)%3]);
-            var h1 = ns1.norm();
-            var h2 = ns2.norm();
-            ns1.normalize();
-            ns2.normalize();
-            var dot1 = box_to_sphere.dot(ns1);
-            var dot2 = box_to_sphere.dot(ns2);
-            if(dot1<h1 && dot1>-h1 && dot2<h2 && dot2>-h2){
-                var dist = Math.abs(dot-h-R);
-                if(side_distance===null || dist < side_distance){
-                    side_distance = dist;
-                    side_dot1 = dot1;
-                    side_dot2 = dot2;
-                    side_h = h;
-                    side_ns.copy(ns);
-                    side_ns1.copy(ns1);
-                    side_ns2.copy(ns2);
-                    side_penetrations++;
-
-                    if(justTest){
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    if(side_penetrations){
-        found = true;
-        var r = this.createContactEquation(bi,bj,si,sj,rsi,rsj);
-        side_ns.mult(-R,r.ri); // Sphere r
-        r.ni.copy(side_ns);
-        r.ni.negate(r.ni); // Normal should be out of sphere
-        side_ns.mult(side_h,side_ns);
-        side_ns1.mult(side_dot1,side_ns1);
-        side_ns.vadd(side_ns1,side_ns);
-        side_ns2.mult(side_dot2,side_ns2);
-        side_ns.vadd(side_ns2,r.rj);
-
-        // Make relative to bodies
-        r.ri.vadd(xi, r.ri);
-        r.ri.vsub(bi.position, r.ri);
-        r.rj.vadd(xj, r.rj);
-        r.rj.vsub(bj.position, r.rj);
-
-        this.result.push(r);
-        this.createFrictionEquationsFromContact(r, this.frictionResult);
+    if(inside){
+        // The sphere center is inside the box, so clamping collapses the
+        // closest point to the center. Resolve against the nearest box corner
+        // instead, which is the closest point of the box surface.
+        var corner = sphereBox_corner;
+        corner.set(
+            local.x >= 0 ? half.x : -half.x,
+            local.y >= 0 ? half.y : -half.y,
+            local.z >= 0 ? half.z : -half.z
+        );
+        corner.vsub(local, normal);
+    } else {
+        closest.vsub(local, normal);
     }
 
-    // Check corners
-    var rj = v3pool.get();
-    var sphere_to_corner = sphereBox_sphere_to_corner;
-    for(var j=0; j!==2 && !found; j++){
-        for(var k=0; k!==2 && !found; k++){
-            for(var l=0; l!==2 && !found; l++){
-                rj.set(0,0,0);
-                if(j){
-                    rj.vadd(sides[0],rj);
-                } else {
-                    rj.vsub(sides[0],rj);
-                }
-                if(k){
-                    rj.vadd(sides[1],rj);
-                } else {
-                    rj.vsub(sides[1],rj);
-                }
-                if(l){
-                    rj.vadd(sides[2],rj);
-                } else {
-                    rj.vsub(sides[2],rj);
-                }
-
-                // World position of corner
-                xj.vadd(rj,sphere_to_corner);
-                sphere_to_corner.vsub(xi,sphere_to_corner);
-
-                if(sphere_to_corner.norm2() < R*R){
-                    if(justTest){
-                        return true;
-                    }
-                    found = true;
-                    var r = this.createContactEquation(bi,bj,si,sj,rsi,rsj);
-                    r.ri.copy(sphere_to_corner);
-                    r.ri.normalize();
-                    r.ni.copy(r.ri);
-                    r.ri.mult(R,r.ri);
-                    r.rj.copy(rj);
-
-                    // Make relative to bodies
-                    r.ri.vadd(xi, r.ri);
-                    r.ri.vsub(bi.position, r.ri);
-                    r.rj.vadd(xj, r.rj);
-                    r.rj.vsub(bj.position, r.rj);
-
-                    this.result.push(r);
-                    this.createFrictionEquationsFromContact(r, this.frictionResult);
-                }
-            }
-        }
+    var dist = normal.normalize();
+    if(dist > R){
+        // Strictly separated: the sphere does not reach the nearest box
+        // feature. Equality (dist === R) is a grazing contact with zero
+        // penetration and is kept, matching convex/convex touching behavior.
+        return;
     }
-    v3pool.release(rj);
-    rj = null;
 
-    // Check edges
-    var edgeTangent = v3pool.get();
-    var edgeCenter = v3pool.get();
-    var r = v3pool.get(); // r = edge center to sphere center
-    var orthogonal = v3pool.get();
-    var dist = v3pool.get();
-    var Nsides = sides.length;
-    for(var j=0; j!==Nsides && !found; j++){
-        for(var k=0; k!==Nsides && !found; k++){
-            if(j%3 !== k%3){
-                // Get edge tangent
-                sides[k].cross(sides[j],edgeTangent);
-                edgeTangent.normalize();
-                sides[j].vadd(sides[k], edgeCenter);
-                r.copy(xi);
-                r.vsub(edgeCenter,r);
-                r.vsub(xj,r);
-                var orthonorm = r.dot(edgeTangent); // distance from edge center to sphere center in the tangent direction
-                edgeTangent.mult(orthonorm,orthogonal); // Vector from edge center to sphere center in the tangent direction
-
-                // Find the third side orthogonal to this one
-                var l = 0;
-                while(l===j%3 || l===k%3){
-                    l++;
-                }
-
-                // vec from edge center to sphere projected to the plane orthogonal to the edge tangent
-                dist.copy(xi);
-                dist.vsub(orthogonal,dist);
-                dist.vsub(edgeCenter,dist);
-                dist.vsub(xj,dist);
-
-                // Distances in tangent direction and distance in the plane orthogonal to it
-                var tdist = Math.abs(orthonorm);
-                var ndist = dist.norm();
-
-                if(tdist < sides[l].norm() && ndist<R){
-                    if(justTest){
-                        return true;
-                    }
-                    found = true;
-                    var res = this.createContactEquation(bi,bj,si,sj,rsi,rsj);
-                    edgeCenter.vadd(orthogonal,res.rj); // box rj
-                    res.rj.copy(res.rj);
-                    dist.negate(res.ni);
-                    res.ni.normalize();
-
-                    res.ri.copy(res.rj);
-                    res.ri.vadd(xj,res.ri);
-                    res.ri.vsub(xi,res.ri);
-                    res.ri.normalize();
-                    res.ri.mult(R,res.ri);
-
-                    // Make relative to bodies
-                    res.ri.vadd(xi, res.ri);
-                    res.ri.vsub(bi.position, res.ri);
-                    res.rj.vadd(xj, res.rj);
-                    res.rj.vsub(bj.position, res.rj);
-
-                    this.result.push(res);
-                    this.createFrictionEquationsFromContact(res, this.frictionResult);
-                }
-            }
-        }
+    if(justTest){
+        return true;
     }
-    v3pool.release(edgeTangent,edgeCenter,r,orthogonal,dist);
+
+    // Rotate the local normal and closest point back to the world frame.
+    var worldNormal = sphereBox_worldNormal;
+    qj.vmult(normal, worldNormal);
+
+    var worldClosest = sphereBox_worldClosest;
+    qj.vmult(closest, worldClosest);
+
+    var r = this.createContactEquation(bi,bj,si,sj,rsi,rsj);
+
+    // Normal points from the sphere toward the box.
+    r.ni.copy(worldNormal);
+
+    // Point on the sphere surface, relative to the sphere body.
+    r.ri.copy(worldNormal);
+    r.ri.mult(R, r.ri);
+    r.ri.vadd(xi, r.ri);
+    r.ri.vsub(bi.position, r.ri);
+
+    // Closest point on the box, relative to the box body.
+    r.rj.copy(worldClosest);
+    r.rj.vadd(xj, r.rj);
+    r.rj.vsub(bj.position, r.rj);
+
+    this.result.push(r);
+    this.createFrictionEquationsFromContact(r, this.frictionResult);
 };
 
 var convex_to_sphere = new Vec3();
@@ -1355,7 +1226,9 @@ Narrowphase.prototype.convexConvex = function(si,sj,xi,xj,qi,qj,bi,bj,rsi,rsj,ju
     if(si.findSeparatingAxis(sj,xi,qi,xj,qj,sepAxis,faceListA,faceListB)){
         var res = [];
         var q = convexConvex_q;
-        si.clipAgainstHull(xi,qi,sj,xj,qj,sepAxis,-100,100,res);
+        // Authoritative penetration along the separating axis, from the SAT.
+        var penetrationDepth = si.testSepAxis(sepAxis, sj, xi, qi, xj, qj);
+        si.clipAgainstHull(xi,qi,sj,xj,qj,sepAxis,-100,100,res,penetrationDepth);
         var numContacts = 0;
         for(var j = 0; j !== res.length; j++){
             if(justTest){
@@ -1365,8 +1238,10 @@ Narrowphase.prototype.convexConvex = function(si,sj,xi,xj,qi,qj,bi,bj,rsi,rsj,ju
                 ri = r.ri,
                 rj = r.rj;
             sepAxis.negate(r.ni);
-            res[j].normal.negate(q);
-            q.mult(res[j].depth, q);
+            // Move the clipped point onto hull A's witness face along the
+            // contact normal. depth is signed and measured on the separating
+            // axis, so it scales the contact normal directly.
+            r.ni.mult(-res[j].depth, q);
             res[j].point.vadd(q, ri);
             rj.copy(res[j].point);
 

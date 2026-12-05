@@ -190,7 +190,7 @@ ConvexPolyhedron.prototype.getFaceNormal = function(i,target){
  * @see http://bullet.googlecode.com/svn/trunk/src/BulletCollision/NarrowPhaseCollision/btPolyhedralContactClipping.cpp
  */
 var cah_WorldNormal = new Vec3();
-ConvexPolyhedron.prototype.clipAgainstHull = function(posA,quatA,hullB,posB,quatB,separatingNormal,minDist,maxDist,result){
+ConvexPolyhedron.prototype.clipAgainstHull = function(posA,quatA,hullB,posB,quatB,separatingNormal,minDist,maxDist,result,penetrationDepth){
     var WorldNormal = cah_WorldNormal;
     var hullA = this;
     var curMaxDist = maxDist;
@@ -225,7 +225,8 @@ ConvexPolyhedron.prototype.clipAgainstHull = function(posA,quatA,hullB,posB,quat
                                  worldVertsB1,
                                  minDist,
                                  maxDist,
-                                 result);
+                                 result,
+                                 penetrationDepth);
     }
 };
 
@@ -254,6 +255,9 @@ ConvexPolyhedron.prototype.findSeparatingAxis = function(hullB,posA,quatA,posB,q
         worldEdge1 = fsa_worldEdge1,
         Cross = fsa_Cross;
 
+    // Every candidate axis that is not a separating axis gives an overlap
+    // interval. Keep the axis with the smallest overlap, i.e. the direction
+    // along which the hulls have to be moved apart by the least distance.
     var dmin = Number.MAX_VALUE;
     var hullA = this;
     var curPlaneTests=0;
@@ -457,7 +461,7 @@ var cfah_faceANormalWS = new Vec3(),
     cfah_worldA1 = new Vec3(),
     cfah_localPlaneNormal = new Vec3(),
     cfah_planeNormalWS = new Vec3();
-ConvexPolyhedron.prototype.clipFaceAgainstHull = function(separatingNormal, posA, quatA, worldVertsB1, minDist, maxDist,result){
+ConvexPolyhedron.prototype.clipFaceAgainstHull = function(separatingNormal, posA, quatA, worldVertsB1, minDist, maxDist,result,penetrationDepth){
     var faceANormalWS = cfah_faceANormalWS,
         edge0 = cfah_edge0,
         WorldEdge0 = cfah_WorldEdge0,
@@ -556,8 +560,24 @@ ConvexPolyhedron.prototype.clipFaceAgainstHull = function(separatingNormal, posA
     quatA.vmult(planeNormalWS,planeNormalWS);
 
     var planeEqWS = localPlaneEq - planeNormalWS.dot(posA);
+
+    // The penetration depth along the separating axis is supplied by the SAT
+    // test (the overlap of the two hull projections on the separating axis).
+    // It is authoritative for every contact point of this pair, so clipping is
+    // only used to decide which hull-B vertices lie behind hull A's witness
+    // face and therefore become contact points. Stored negative to match the
+    // depth <= 0 contact convention.
+    var depth = penetrationDepth === undefined ? 0 : -penetrationDepth;
+
     for (var i=0; i<pVtxIn.length; i++){
-        var depth = planeNormalWS.dot(pVtxIn[i]) + planeEqWS; //???
+        // A clipped hull-B vertex only makes contact when it lies on or behind
+        // hull A's witness face plane. A small epsilon keeps vertices that just
+        // touch the plane (zero-penetration contacts) from being dropped.
+        var signedDistance = planeNormalWS.dot(pVtxIn[i]) + planeEqWS;
+        if(signedDistance > 1e-6){
+            continue;
+        }
+
         /*console.log("depth calc from normal=",planeNormalWS.toString()," and constant "+planeEqWS+" and vertex ",pVtxIn[i].toString()," gives "+depth);*/
         if (depth <=minDist){
             console.log("clamped: depth="+depth+" to minDist="+(minDist+""));
@@ -566,19 +586,17 @@ ConvexPolyhedron.prototype.clipFaceAgainstHull = function(separatingNormal, posA
 
         if (depth <=maxDist){
             var point = pVtxIn[i];
-            if(depth<=0){
-                /*console.log("Got contact point ",point.toString(),
-                  ", depth=",depth,
-                  "contact normal=",separatingNormal.toString(),
-                  "plane",planeNormalWS.toString(),
-                  "planeConstant",planeEqWS);*/
-                var p = {
-                    point:point,
-                    normal:planeNormalWS,
-                    depth: depth,
-                };
-                result.push(p);
-            }
+            /*console.log("Got contact point ",point.toString(),
+              ", depth=",depth,
+              "contact normal=",separatingNormal.toString(),
+              "plane",planeNormalWS.toString(),
+              "planeConstant",planeEqWS);*/
+            var p = {
+                point:point,
+                normal:separatingNormal,
+                depth: depth,
+            };
+            result.push(p);
         }
     }
 };
@@ -878,27 +896,26 @@ ConvexPolyhedron.prototype.pointIsInside = function(p){
  */
 var project_worldVertex = new Vec3();
 var project_localAxis = new Vec3();
-var project_localOrigin = new Vec3();
 ConvexPolyhedron.project = function(hull, axis, pos, quat, result){
     var n = hull.vertices.length,
         worldVertex = project_worldVertex,
         localAxis = project_localAxis,
         max = 0,
         min = 0,
-        localOrigin = project_localOrigin,
         vs = hull.vertices;
 
-    localOrigin.setZero();
-
-    // Transform the axis to local
+    // A world vertex of the hull is quat*v + pos. Its projection onto the
+    // world axis is:
+    //     (quat*v + pos) . axis = v . (quat^-1 * axis) + pos . axis
+    // Transform the axis to the hull local frame and add the translation
+    // term pos . axis, which is shared by every vertex.
     Transform.vectorToLocalFrame(pos, quat, axis, localAxis);
-    Transform.pointToLocalFrame(pos, quat, localOrigin, localOrigin);
-    var add = localOrigin.dot(localAxis);
+    var offset = pos.dot(axis);
 
-    min = max = vs[0].dot(localAxis);
+    min = max = vs[0].dot(localAxis) + offset;
 
     for(var i = 1; i < n; i++){
-        var val = vs[i].dot(localAxis);
+        var val = vs[i].dot(localAxis) + offset;
 
         if(val > max){
             max = val;
@@ -908,9 +925,6 @@ ConvexPolyhedron.project = function(hull, axis, pos, quat, result){
             min = val;
         }
     }
-
-    min -= add;
-    max -= add;
 
     if(min > max){
         // Inconsistent - swap
