@@ -1,0 +1,7 @@
+{
+  "name": "dock-hull",
+  "version": "0.6.2",
+  "description": "dock-hull",
+  "main": "./src/Cannon.js",
+  "license": "MIT"
+}
